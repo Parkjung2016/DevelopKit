@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -11,6 +13,9 @@ using PackageInfo = UnityEditor.PackageManager.PackageInfo;
 
 namespace PJDev.DevelopKit.Editors
 {
+#if UNITY_6000_5_OR_NEWER
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
+#endif
     internal static class DevelopKitHubPackages
     {
         public readonly struct Entry
@@ -44,8 +49,23 @@ namespace PJDev.DevelopKit.Editors
         };
     }
 
-    internal static class DevelopKitHubUpdateService
+#if UNITY_6000_5_OR_NEWER
+    [Unity.Scripting.LifecycleManagement.AutoStaticsCleanup]
+#endif
+    internal static partial class DevelopKitHubUpdateService
     {
+        internal const int CheckIntervalSeconds = 15 * 60;
+        private const int FailureRetrySeconds = 5 * 60;
+        private const string CachePrefix = "PJDev.DevelopKit.Hub.Update.";
+        private const string RateLimitKey = CachePrefix + "RetryAfter";
+        private static readonly Dictionary<string, Task<string>> pendingVersions = new();
+
+        [Serializable]
+        private sealed class PackageManifest
+        {
+            public string version;
+        }
+
         public static async Task<bool> HasAnyUpdateAvailableAsync()
         {
             PackageCollection installed = await GetInstalledPackagesAsync();
@@ -117,16 +137,37 @@ namespace PJDev.DevelopKit.Editors
             if (!TryParseGitHubUrl(packageUrl, out string owner, out string repo, out string gitRef, out string packagePath))
                 return null;
 
-            string commitHash = await FetchCommitHashAsync(owner, repo, gitRef);
-            if (string.IsNullOrEmpty(commitHash))
-                return null;
-
             string packageJsonPath = string.IsNullOrEmpty(packagePath)
                 ? "package.json"
                 : $"{packagePath.Trim('/')}/package.json";
-            string rawUrl = $"https://raw.githubusercontent.com/{owner}/{repo}/{commitHash}/{packageJsonPath}";
+            string rawUrl = $"https://raw.githubusercontent.com/{owner}/{repo}/{gitRef}/{packageJsonPath}";
+            if (pendingVersions.TryGetValue(rawUrl, out Task<string> pending))
+                return await pending;
 
+            // 같은 공개 패키지의 조회 결과는 에디터를 다시 열거나 프로젝트를 바꿔도 공유합니다.
+            string key = CachePrefix + rawUrl;
+            string cachedVersion = EditorPrefs.GetString(key + ".Version", null);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if (now < ReadTimestamp(RateLimitKey) || now < ReadTimestamp(key + ".NextCheck"))
+                return cachedVersion;
+
+            WriteTimestamp(key + ".NextCheck", now + FailureRetrySeconds);
+            Task<string> fetch = FetchVersionAsync(rawUrl, key, cachedVersion);
+            pendingVersions.Add(rawUrl, fetch);
+            try
+            {
+                return await fetch;
+            }
+            finally
+            {
+                pendingVersions.Remove(rawUrl);
+            }
+        }
+
+        private static async Task<string> FetchVersionAsync(string rawUrl, string key, string cachedVersion)
+        {
             using UnityWebRequest request = UnityWebRequest.Get(rawUrl);
+            request.timeout = 15;
             request.SetRequestHeader("User-Agent", "DevelopKit-Hub");
 
             UnityWebRequestAsyncOperation operation = request.SendWebRequest();
@@ -135,13 +176,55 @@ namespace PJDev.DevelopKit.Editors
 
             if (request.result != UnityWebRequest.Result.Success)
             {
-                Debug.LogWarning($"Failed to fetch package version from '{rawUrl}': {request.error}");
-                return null;
+                RecordRateLimit(request);
+                return cachedVersion;
             }
 
-            Match match = Regex.Match(request.downloadHandler.text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
-            return match.Success ? match.Groups[1].Value : null;
+            string version;
+            try
+            {
+                version = JsonUtility.FromJson<PackageManifest>(request.downloadHandler.text)?.version;
+            }
+            catch (ArgumentException)
+            {
+                return cachedVersion;
+            }
+
+            if (string.IsNullOrEmpty(version))
+                return cachedVersion;
+            EditorPrefs.SetString(key + ".Version", version);
+            WriteTimestamp(key + ".NextCheck", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + CheckIntervalSeconds);
+            return version;
         }
+
+        private static void RecordRateLimit(UnityWebRequest request)
+        {
+            string remaining = request.GetResponseHeader("X-RateLimit-Remaining");
+            string retryAfter = request.GetResponseHeader("Retry-After");
+            bool limited = request.responseCode == 429 || (request.responseCode == 403 &&
+                (remaining == "0" || !string.IsNullOrEmpty(retryAfter) ||
+                 request.downloadHandler.text.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0));
+            if (!limited)
+                return;
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            long retryAt = now + FailureRetrySeconds;
+            if (long.TryParse(retryAfter, out long seconds) && seconds >= 0 && seconds <= long.MaxValue - now)
+                retryAt = Math.Max(retryAt, now + seconds);
+            else if (DateTimeOffset.TryParse(retryAfter, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var date))
+                retryAt = Math.Max(retryAt, date.ToUnixTimeSeconds());
+
+            if (remaining == "0" && long.TryParse(request.GetResponseHeader("X-RateLimit-Reset"), out long reset))
+                retryAt = Math.Max(retryAt, reset);
+
+            WriteTimestamp(RateLimitKey, Math.Max(ReadTimestamp(RateLimitKey), retryAt));
+        }
+
+        private static long ReadTimestamp(string key) =>
+            long.TryParse(EditorPrefs.GetString(key), out long value) ? value : 0;
+
+        private static void WriteTimestamp(string key, long value) =>
+            EditorPrefs.SetString(key, value.ToString(CultureInfo.InvariantCulture));
 
         private static int[] ParseVersion(string version)
         {
@@ -154,70 +237,6 @@ namespace PJDev.DevelopKit.Editors
                 parts.Length > 1 && int.TryParse(parts[1], out int minor) ? minor : 0,
                 parts.Length > 2 && int.TryParse(parts[2], out int patch) ? patch : 0,
             };
-        }
-
-        private static async Task<string> FetchCommitHashAsync(string owner, string repo, string gitRef)
-        {
-            if (string.IsNullOrEmpty(gitRef) || gitRef.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
-            {
-                gitRef = await FetchDefaultBranchAsync(owner, repo);
-                if (string.IsNullOrEmpty(gitRef))
-                    return null;
-            }
-
-            if (IsCommitHash(gitRef))
-                return gitRef;
-
-            string apiUrl = $"https://api.github.com/repos/{owner}/{repo}/commits/{gitRef}";
-            using UnityWebRequest request = UnityWebRequest.Get(apiUrl);
-            request.SetRequestHeader("User-Agent", "DevelopKit-Hub");
-
-            UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-            while (!operation.isDone)
-                await Task.Yield();
-
-            if (request.result != UnityWebRequest.Result.Success)
-            {
-                Debug.LogWarning($"Failed to resolve commit hash for '{owner}/{repo}@{gitRef}': {request.error}");
-                return null;
-            }
-
-            Match match = Regex.Match(request.downloadHandler.text, "\"sha\"\\s*:\\s*\"([^\"]+)\"");
-            return match.Success ? match.Groups[1].Value : null;
-        }
-
-        private static bool IsCommitHash(string value)
-        {
-            if (value.Length < 7 || value.Length > 40)
-                return false;
-
-            foreach (char c in value)
-            {
-                bool isHex = (c >= '0' && c <= '9') ||
-                             (c >= 'a' && c <= 'f') ||
-                             (c >= 'A' && c <= 'F');
-                if (!isHex)
-                    return false;
-            }
-
-            return true;
-        }
-
-        private static async Task<string> FetchDefaultBranchAsync(string owner, string repo)
-        {
-            string apiUrl = $"https://api.github.com/repos/{owner}/{repo}";
-            using UnityWebRequest request = UnityWebRequest.Get(apiUrl);
-            request.SetRequestHeader("User-Agent", "DevelopKit-Hub");
-
-            UnityWebRequestAsyncOperation operation = request.SendWebRequest();
-            while (!operation.isDone)
-                await Task.Yield();
-
-            if (request.result != UnityWebRequest.Result.Success)
-                return null;
-
-            Match match = Regex.Match(request.downloadHandler.text, "\"default_branch\"\\s*:\\s*\"([^\"]+)\"");
-            return match.Success ? match.Groups[1].Value : null;
         }
 
         private static bool TryParseGitHubUrl(
