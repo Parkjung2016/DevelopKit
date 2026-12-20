@@ -5,6 +5,7 @@
         <ui:VisualElement name="Image" style="flex-grow: 1; background-image: url(&quot;project://database/Assets/Kit/Editor/Arts/HubTitle.psd?fileID=2800000&amp;guid=0b652e99037a0cb4693412dcc617aeb7&amp;type=3#HubTitle&quot;);"/>
     </ui:VisualElement>
     <ui:Label text="DevelopKit은 게임개발에 필요한 시스템, 유틸리티를&#10;제공하는 툴 입니다. " name="Desc" style="margin-right: 30px; margin-left: 30px; -unity-text-generator: advanced; -unity-text-auto-size: best-fit 10px 20px; padding-bottom: 15px; padding-top: 10px;"/>
+    <ui:Button name="CheckUpdates" text="Check Updates" style="align-self: flex-end; flex-shrink: 0;"/>
     <ui:VisualElement name="InstalGroups" style="flex-grow: 1;">
         <ui:VisualElement name="DevelopKit" style="flex-grow: 0; display: none; margin-top: 5px; margin-bottom: 5px;">
             <ui:Button name="Btn_Update" text="Update DevelopKit"/>

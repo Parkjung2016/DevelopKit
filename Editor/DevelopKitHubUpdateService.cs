@@ -83,12 +83,12 @@ namespace PJDev.DevelopKit.Editors
             return false;
         }
 
-        public static async Task<bool> IsUpdateAvailableAsync(PackageInfo packageInfo, string packageUrl)
+        public static async Task<bool> IsUpdateAvailableAsync(PackageInfo packageInfo, string packageUrl, bool refresh = false)
         {
             if (string.IsNullOrEmpty(packageInfo?.version))
                 return false;
 
-            string latestVersion = await FetchRemotePackageVersionAsync(packageUrl);
+            string latestVersion = await FetchRemotePackageVersionAsync(packageUrl, refresh);
             if (string.IsNullOrEmpty(latestVersion))
                 return false;
 
@@ -132,7 +132,7 @@ namespace PJDev.DevelopKit.Editors
             return 0;
         }
 
-        public static async Task<string> FetchRemotePackageVersionAsync(string packageUrl)
+        public static async Task<string> FetchRemotePackageVersionAsync(string packageUrl, bool refresh = false)
         {
             if (!TryParseGitHubUrl(packageUrl, out string owner, out string repo, out string gitRef, out string packagePath))
                 return null;
@@ -148,10 +148,11 @@ namespace PJDev.DevelopKit.Editors
             string key = CachePrefix + rawUrl;
             string cachedVersion = EditorPrefs.GetString(key + ".Version", null);
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (now < ReadTimestamp(RateLimitKey) || now < ReadTimestamp(key + ".NextCheck"))
+            if (now < ReadTimestamp(RateLimitKey) || now < ReadTimestamp(key + ".RetryAfter") ||
+                (!refresh && now < ReadTimestamp(key + ".NextCheck")))
                 return cachedVersion;
 
-            WriteTimestamp(key + ".NextCheck", now + FailureRetrySeconds);
+            WriteTimestamp(key + ".RetryAfter", now + FailureRetrySeconds);
             Task<string> fetch = FetchVersionAsync(rawUrl, key, cachedVersion);
             pendingVersions.Add(rawUrl, fetch);
             try
@@ -193,6 +194,8 @@ namespace PJDev.DevelopKit.Editors
             if (string.IsNullOrEmpty(version))
                 return cachedVersion;
             EditorPrefs.SetString(key + ".Version", version);
+            // 수동 확인을 반복해서 눌러도 요청이 몰리지 않게 합니다.
+            WriteTimestamp(key + ".RetryAfter", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 30);
             WriteTimestamp(key + ".NextCheck", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + CheckIntervalSeconds);
             return version;
         }

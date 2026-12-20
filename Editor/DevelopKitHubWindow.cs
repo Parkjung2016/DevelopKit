@@ -34,7 +34,7 @@ namespace PJDev.DevelopKit.Editors
             await BuildUIAsync();
         }
 
-        private async Task BuildUIAsync()
+        private async Task BuildUIAsync(bool refresh = false)
         {
             VisualElement root = rootVisualElement;
             root.Clear();
@@ -43,6 +43,10 @@ namespace PJDev.DevelopKit.Editors
             dimmed = uxml.Q("Dimmed");
             dimmedText = uxml.Q<Label>("DimmedText");
             root.Add(uxml);
+            Button checkUpdates = uxml.Q<Button>("CheckUpdates");
+            checkUpdates.tooltip = "Check for new package versions. Server rate limits still apply.";
+            checkUpdates.clicked += async () => await BuildUIAsync(refresh: true);
+            checkUpdates.SetEnabled(false);
 
             SetDimmed(true, "로딩 중...");
 
@@ -52,23 +56,29 @@ namespace PJDev.DevelopKit.Editors
 
                 SetDimmed(true, "버전 확인 중...");
 
-                await SetDevelopKitUpdateSectionAsync(installedPackages, uxml.Q("DevelopKit"));
+                await SetDevelopKitUpdateSectionAsync(installedPackages, uxml.Q("DevelopKit"), refresh);
                 await SetPackageSectionAsync(
                     installedPackages,
                     uxml.Q("BasicTemplate"),
                     DevelopKitHubPackages.BasicTemplateName,
                     DevelopKitHubPackages.BasicTemplateUrl,
-                    "Basic Template");
+                    "Basic Template", refresh);
                 await SetPackageSectionAsync(
                     installedPackages,
                     uxml.Q("Framework"),
                     DevelopKitHubPackages.FrameworkName,
                     DevelopKitHubPackages.FrameworkUrl,
-                    "Framework");
+                    "Framework", refresh);
+            }
+            catch (Exception exception)
+            {
+                checkUpdates.tooltip = exception.Message;
+                Debug.LogWarning($"DevelopKit Hub update check failed: {exception.Message}");
             }
             finally
             {
                 SetDimmed(false);
+                checkUpdates.SetEnabled(true);
             }
         }
 
@@ -80,7 +90,7 @@ namespace PJDev.DevelopKit.Editors
                 dimmedText.text = message;
         }
 
-        private async Task SetDevelopKitUpdateSectionAsync(PackageCollection installed, VisualElement section)
+        private async Task SetDevelopKitUpdateSectionAsync(PackageCollection installed, VisualElement section, bool refresh)
         {
             section.style.display = DisplayStyle.None;
 
@@ -88,7 +98,7 @@ namespace PJDev.DevelopKit.Editors
             if (packageInfo == null)
                 return;
 
-            if (!await DevelopKitHubUpdateService.IsUpdateAvailableAsync(packageInfo, DevelopKitHubPackages.DevelopKitUrl))
+            if (!await DevelopKitHubUpdateService.IsUpdateAvailableAsync(packageInfo, DevelopKitHubPackages.DevelopKitUrl, refresh))
                 return;
 
             Button updateBtn = section.Q<Button>("Btn_Update");
@@ -115,7 +125,8 @@ namespace PJDev.DevelopKit.Editors
             VisualElement section,
             string packageName,
             string packageUrl,
-            string displayName)
+            string displayName,
+            bool refresh)
         {
             VisualElement background = section.Q("Background");
             Button btn = background.Q<Button>("Btn_Install");
@@ -143,9 +154,15 @@ namespace PJDev.DevelopKit.Editors
                     }
                 };
 
-                if (await DevelopKitHubUpdateService.IsUpdateAvailableAsync(packageInfo, packageUrl))
+                string latestVersion = await DevelopKitHubUpdateService.FetchRemotePackageVersionAsync(packageUrl, refresh);
+                btn.tooltip = string.IsNullOrEmpty(latestVersion)
+                    ? $"Installed: {packageInfo.version}. Remote version unavailable."
+                    : $"Installed: {packageInfo.version}. Latest known: {latestVersion}.";
+                if (!string.IsNullOrEmpty(latestVersion) &&
+                    DevelopKitHubUpdateService.CompareVersions(latestVersion, packageInfo.version) > 0)
                 {
                     updateBtn.text = $"Update {displayName}";
+                    updateBtn.tooltip = $"{packageInfo.version} → {latestVersion}";
                     updateBtn.style.display = DisplayStyle.Flex;
                     SetSectionUpdatable(section);
                     updateBtn.clicked += async () =>
