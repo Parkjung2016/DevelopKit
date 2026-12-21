@@ -56,6 +56,7 @@ namespace PJDev.DevelopKit.Editors
     {
         internal const int CheckIntervalSeconds = 15 * 60;
         private const int FailureRetrySeconds = 5 * 60;
+        private const int ManualRetrySeconds = 10;
         private const string CachePrefix = "PJDev.DevelopKit.Hub.Update.";
         private const string RateLimitKey = CachePrefix + "RetryAfter";
         private static readonly Dictionary<string, Task<string>> pendingVersions = new();
@@ -148,12 +149,24 @@ namespace PJDev.DevelopKit.Editors
             string key = CachePrefix + rawUrl;
             string cachedVersion = EditorPrefs.GetString(key + ".Version", null);
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (now < ReadTimestamp(RateLimitKey) || now < ReadTimestamp(key + ".RetryAfter") ||
-                (!refresh && now < ReadTimestamp(key + ".NextCheck")))
+            if (now < ReadTimestamp(RateLimitKey))
                 return cachedVersion;
 
+            if (refresh)
+            {
+                if (now < ReadTimestamp(key + ".ManualRetryAfter"))
+                    return cachedVersion;
+                WriteTimestamp(key + ".ManualRetryAfter", now + ManualRetrySeconds);
+            }
+            else if (now < ReadTimestamp(key + ".RetryAfter") || now < ReadTimestamp(key + ".NextCheck"))
+            {
+                return cachedVersion;
+            }
+
             WriteTimestamp(key + ".RetryAfter", now + FailureRetrySeconds);
-            Task<string> fetch = FetchVersionAsync(rawUrl, key, cachedVersion);
+            // 수동 확인에서는 CDN에 남은 이전 manifest도 건너뜁니다.
+            string requestUrl = refresh ? $"{rawUrl}?check={now.ToString(CultureInfo.InvariantCulture)}" : rawUrl;
+            Task<string> fetch = FetchVersionAsync(requestUrl, key, cachedVersion);
             pendingVersions.Add(rawUrl, fetch);
             try
             {
@@ -194,8 +207,7 @@ namespace PJDev.DevelopKit.Editors
             if (string.IsNullOrEmpty(version))
                 return cachedVersion;
             EditorPrefs.SetString(key + ".Version", version);
-            // 수동 확인을 반복해서 눌러도 요청이 몰리지 않게 합니다.
-            WriteTimestamp(key + ".RetryAfter", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 30);
+            EditorPrefs.DeleteKey(key + ".RetryAfter");
             WriteTimestamp(key + ".NextCheck", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + CheckIntervalSeconds);
             return version;
         }
@@ -206,7 +218,7 @@ namespace PJDev.DevelopKit.Editors
             string retryAfter = request.GetResponseHeader("Retry-After");
             bool limited = request.responseCode == 429 || (request.responseCode == 403 &&
                 (remaining == "0" || !string.IsNullOrEmpty(retryAfter) ||
-                 request.downloadHandler.text.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0));
+                 request.downloadHandler?.text?.IndexOf("rate limit", StringComparison.OrdinalIgnoreCase) >= 0));
             if (!limited)
                 return;
 
