@@ -59,7 +59,19 @@ namespace PJDev.DevelopKit.Editors
         private const int ManualRetrySeconds = 10;
         private const string CachePrefix = "PJDev.DevelopKit.Hub.Update.";
         private const string RateLimitKey = CachePrefix + "RetryAfter";
-        private static readonly Dictionary<string, Task<string>> pendingVersions = new();
+        private static readonly Dictionary<string, Task<VersionCheck>> pendingVersions = new();
+
+        internal readonly struct VersionCheck
+        {
+            internal readonly string Version;
+            internal readonly string Error;
+
+            internal VersionCheck(string version, string error = null)
+            {
+                Version = version;
+                Error = error;
+            }
+        }
 
         [Serializable]
         private sealed class PackageManifest
@@ -89,7 +101,7 @@ namespace PJDev.DevelopKit.Editors
             if (string.IsNullOrEmpty(packageInfo?.version))
                 return false;
 
-            string latestVersion = await FetchRemotePackageVersionAsync(packageUrl, refresh);
+            string latestVersion = (await FetchRemotePackageVersionAsync(packageUrl, refresh)).Version;
             if (string.IsNullOrEmpty(latestVersion))
                 return false;
 
@@ -133,40 +145,43 @@ namespace PJDev.DevelopKit.Editors
             return 0;
         }
 
-        public static async Task<string> FetchRemotePackageVersionAsync(string packageUrl, bool refresh = false)
+        internal static async Task<VersionCheck> FetchRemotePackageVersionAsync(string packageUrl, bool refresh = false)
         {
             if (!TryParseGitHubUrl(packageUrl, out string owner, out string repo, out string gitRef, out string packagePath))
-                return null;
+                return new VersionCheck(null, "Not a supported GitHub package URL.");
 
             string packageJsonPath = string.IsNullOrEmpty(packagePath)
                 ? "package.json"
                 : $"{packagePath.Trim('/')}/package.json";
             string rawUrl = $"https://raw.githubusercontent.com/{owner}/{repo}/{gitRef}/{packageJsonPath}";
-            if (pendingVersions.TryGetValue(rawUrl, out Task<string> pending))
+            if (pendingVersions.TryGetValue(rawUrl, out Task<VersionCheck> pending))
                 return await pending;
 
             // 같은 공개 패키지의 조회 결과는 에디터를 다시 열거나 프로젝트를 바꿔도 공유합니다.
             string key = CachePrefix + rawUrl;
             string cachedVersion = EditorPrefs.GetString(key + ".Version", null);
+            string cachedError = EditorPrefs.GetString(key + ".Error", string.Empty);
+            var cached = new VersionCheck(cachedVersion, string.IsNullOrEmpty(cachedError) ? null : cachedError);
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (now < ReadTimestamp(RateLimitKey))
-                return cachedVersion;
+            long rateLimitUntil = ReadTimestamp(RateLimitKey);
+            if (now < rateLimitUntil)
+                return new VersionCheck(cachedVersion, $"GitHub rate limit. Try again in {rateLimitUntil - now}s.");
 
             if (refresh)
             {
                 if (now < ReadTimestamp(key + ".ManualRetryAfter"))
-                    return cachedVersion;
+                    return cached;
                 WriteTimestamp(key + ".ManualRetryAfter", now + ManualRetrySeconds);
             }
             else if (now < ReadTimestamp(key + ".RetryAfter") || now < ReadTimestamp(key + ".NextCheck"))
             {
-                return cachedVersion;
+                return cached;
             }
 
             WriteTimestamp(key + ".RetryAfter", now + FailureRetrySeconds);
             // 수동 확인에서는 CDN에 남은 이전 manifest도 건너뜁니다.
             string requestUrl = refresh ? $"{rawUrl}?check={now.ToString(CultureInfo.InvariantCulture)}" : rawUrl;
-            Task<string> fetch = FetchVersionAsync(requestUrl, key, cachedVersion);
+            Task<VersionCheck> fetch = FetchVersionAsync(requestUrl, key, cachedVersion);
             pendingVersions.Add(rawUrl, fetch);
             try
             {
@@ -178,7 +193,7 @@ namespace PJDev.DevelopKit.Editors
             }
         }
 
-        private static async Task<string> FetchVersionAsync(string rawUrl, string key, string cachedVersion)
+        private static async Task<VersionCheck> FetchVersionAsync(string rawUrl, string key, string cachedVersion)
         {
             using UnityWebRequest request = UnityWebRequest.Get(rawUrl);
             request.timeout = 15;
@@ -191,25 +206,37 @@ namespace PJDev.DevelopKit.Editors
             if (request.result != UnityWebRequest.Result.Success)
             {
                 RecordRateLimit(request);
-                return cachedVersion;
+                string reason = request.responseCode > 0
+                    ? $"GitHub returned HTTP {request.responseCode}: {request.error}"
+                    : $"Could not reach GitHub: {request.error}";
+                return RememberFailure(key, cachedVersion, reason);
             }
 
             string version;
             try
             {
-                version = JsonUtility.FromJson<PackageManifest>(request.downloadHandler.text)?.version;
+                string manifest = request.downloadHandler.text?.TrimStart('\uFEFF');
+                version = JsonUtility.FromJson<PackageManifest>(manifest)?.version;
             }
             catch (ArgumentException)
             {
-                return cachedVersion;
+                return RememberFailure(key, cachedVersion, "Remote package.json is not valid JSON.");
             }
 
-            if (string.IsNullOrEmpty(version))
-                return cachedVersion;
+            if (string.IsNullOrWhiteSpace(version))
+                return RememberFailure(key, cachedVersion, "Remote package.json is missing its version.");
+            version = version.Trim();
             EditorPrefs.SetString(key + ".Version", version);
+            EditorPrefs.DeleteKey(key + ".Error");
             EditorPrefs.DeleteKey(key + ".RetryAfter");
             WriteTimestamp(key + ".NextCheck", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + CheckIntervalSeconds);
-            return version;
+            return new VersionCheck(version);
+        }
+
+        private static VersionCheck RememberFailure(string key, string cachedVersion, string reason)
+        {
+            EditorPrefs.SetString(key + ".Error", reason);
+            return new VersionCheck(cachedVersion, reason);
         }
 
         private static void RecordRateLimit(UnityWebRequest request)

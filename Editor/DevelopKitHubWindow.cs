@@ -69,6 +69,9 @@ namespace PJDev.DevelopKit.Editors
                     DevelopKitHubPackages.FrameworkName,
                     DevelopKitHubPackages.FrameworkUrl,
                     "Framework", refresh);
+                string hubVersionStatus = uxml.Q("DevelopKit").tooltip;
+                if (!string.IsNullOrEmpty(hubVersionStatus))
+                    checkUpdates.tooltip += $"\nDevelopKit: {hubVersionStatus}";
             }
             catch (Exception exception)
             {
@@ -93,15 +96,21 @@ namespace PJDev.DevelopKit.Editors
         private async Task SetDevelopKitUpdateSectionAsync(PackageCollection installed, VisualElement section, bool refresh)
         {
             section.style.display = DisplayStyle.None;
+            section.tooltip = null;
 
             PackageInfo packageInfo = installed.FirstOrDefault(p => p.name == DevelopKitHubPackages.DevelopKitName);
             if (packageInfo == null)
                 return;
 
-            if (!await DevelopKitHubUpdateService.IsUpdateAvailableAsync(packageInfo, DevelopKitHubPackages.DevelopKitUrl, refresh))
+            var check = await DevelopKitHubUpdateService.FetchRemotePackageVersionAsync(DevelopKitHubPackages.DevelopKitUrl, refresh);
+            if (check.Error != null)
+                section.tooltip = BuildVersionTooltip(packageInfo.version, check);
+            if (string.IsNullOrEmpty(check.Version) ||
+                DevelopKitHubUpdateService.CompareVersions(check.Version, packageInfo.version) <= 0)
                 return;
 
             Button updateBtn = section.Q<Button>("Btn_Update");
+            updateBtn.tooltip = BuildVersionTooltip(packageInfo.version, check);
             updateBtn.clicked += async () =>
             {
                 SetDimmed(true, "업데이트 중...");
@@ -154,15 +163,14 @@ namespace PJDev.DevelopKit.Editors
                     }
                 };
 
-                string latestVersion = await DevelopKitHubUpdateService.FetchRemotePackageVersionAsync(packageUrl, refresh);
-                btn.tooltip = string.IsNullOrEmpty(latestVersion)
-                    ? $"Installed: {packageInfo.version}. Remote version unavailable."
-                    : $"Installed: {packageInfo.version}. Latest known: {latestVersion}.";
+                var check = await DevelopKitHubUpdateService.FetchRemotePackageVersionAsync(packageUrl, refresh);
+                string latestVersion = check.Version;
+                btn.tooltip = BuildVersionTooltip(packageInfo.version, check);
                 if (!string.IsNullOrEmpty(latestVersion) &&
                     DevelopKitHubUpdateService.CompareVersions(latestVersion, packageInfo.version) > 0)
                 {
                     updateBtn.text = $"Update {displayName}";
-                    updateBtn.tooltip = $"{packageInfo.version} → {latestVersion}";
+                    updateBtn.tooltip = btn.tooltip;
                     updateBtn.style.display = DisplayStyle.Flex;
                     SetSectionUpdatable(section);
                     updateBtn.clicked += async () =>
@@ -200,6 +208,14 @@ namespace PJDev.DevelopKit.Editors
                     }
                 };
             }
+        }
+
+        private static string BuildVersionTooltip(string installed, DevelopKitHubUpdateService.VersionCheck check)
+        {
+            string version = string.IsNullOrEmpty(check.Version) ? "No remote version known."
+                : $"Latest known: {check.Version}.";
+            return check.Error == null ? $"Installed: {installed}. {version}"
+                : $"Installed: {installed}. {version}\nRemote check failed: {check.Error}";
         }
 
         private void SetSectionInstallable(VisualElement section)
